@@ -1,0 +1,27 @@
+{
+  "name": "dcat-plus/apidocs",
+  "description": "API docs generator for Laravel 8 based on controller annotations.",
+  "type": "library",
+  "license": "MIT",
+  "require": {
+    "php": "^7.4",
+    "illuminate/support": "^8.75",
+    "illuminate/routing": "^8.75",
+    "illuminate/console": "^8.75",
+    "illuminate/filesystem": "^8.75"
+  },
+  "autoload": {
+    "psr-4": {
+      "DcatPlus\\Apidocs\\": "src/"
+    }
+  },
+  "extra": {
+    "laravel": {
+      "providers": [
+        "DcatPlus\\Apidocs\\ApidocsServiceProvider"
+      ]
+    }
+  },
+  "minimum-stability": "dev",
+  "prefer-stable": true
+}
