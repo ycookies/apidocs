@@ -46,6 +46,9 @@ class OpenApiGenerator
                 $action = $route->getAction();
                 $doc = $this->extractDocComment($action);
                 $parsed = $this->parser->parse($doc);
+                if (! $this->shouldIncludeParsedOperation($parsed, $config)) {
+                    continue;
+                }
 
                 $methods = array_values(array_filter($route->methods(), function ($method) {
                     return ! in_array(strtoupper($method), ['HEAD', 'OPTIONS']);
@@ -86,7 +89,8 @@ class OpenApiGenerator
                 'description' => isset($config['info']['description']) ? $config['info']['description'] : '',
             ],
             'servers' => $this->makeServers(isset($config['servers']) ? $config['servers'] : [], $config),
-            'paths' => $paths,
+            'tags' => $this->makeTags($paths, $config),
+            'paths' => $this->sortPathsByTags($paths, $config),
         ];
 
         if ($useBearerAuth) {
@@ -106,6 +110,15 @@ class OpenApiGenerator
         }
 
         return $spec;
+    }
+
+    protected function shouldIncludeParsedOperation(array $parsed, array $config)
+    {
+        if (empty($parsed['internal'])) {
+            return true;
+        }
+
+        return (bool) data_get($config, 'scan.include_internal', false);
     }
 
     protected function shouldIncludeRoute($route, array $config, $uri)
@@ -179,8 +192,10 @@ class OpenApiGenerator
     protected function buildOperation($route, $routeUri, array $action, array $parsed, $httpMethod)
     {
         $attributesMeta = $this->extractScrambleAttributesMeta($action);
-        if (! $parsed['group'] && $attributesMeta['group']) {
+        if ($attributesMeta['group']) {
             $parsed['group'] = $attributesMeta['group'];
+            $parsed['groupDescription'] = $attributesMeta['groupDescription'];
+            $parsed['groupWeight'] = $attributesMeta['groupWeight'];
         }
         $parsed['queryParams'] = $this->mergeParams($parsed['queryParams'], $attributesMeta['queryParams']);
         $parsed['pathParams'] = $this->mergeParams($parsed['pathParams'], $attributesMeta['pathParams']);
@@ -230,6 +245,16 @@ class OpenApiGenerator
             'parameters' => $parameters,
             'responses' => $responses,
         ];
+
+        if ($parsed['group'] && (! is_null($parsed['groupDescription']) || ! is_null($parsed['groupWeight']))) {
+            $operation['x-apidocs-group'] = array_filter([
+                'name' => $parsed['group'],
+                'description' => $parsed['groupDescription'],
+                'weight' => $parsed['groupWeight'],
+            ], function ($value) {
+                return ! is_null($value);
+            });
+        }
 
         if ($parsed['deprecated']) {
             $operation['deprecated'] = true;
@@ -305,6 +330,8 @@ class OpenApiGenerator
      *
      * @return array{
      *   group: string|null,
+     *   groupDescription: string|null,
+     *   groupWeight: int|null,
      *   queryParams: array<int, array<string, mixed>>,
      *   pathParams: array<int, array<string, mixed>>,
      *   headerParams: array<int, array<string, mixed>>,
@@ -315,6 +342,8 @@ class OpenApiGenerator
     {
         $meta = [
             'group' => null,
+            'groupDescription' => null,
+            'groupWeight' => null,
             'queryParams' => [],
             'pathParams' => [],
             'headerParams' => [],
@@ -339,16 +368,19 @@ class OpenApiGenerator
 
         // PHP < 8 does not support attributes reflection API.
         if (! method_exists($classReflection, 'getAttributes') || ! method_exists($methodReflection, 'getAttributes')) {
-            $meta['group'] = $this->extractGroupNameFromSourceFallback($classReflection, $methodReflection);
+            $meta = array_merge($meta, $this->extractGroupMetaFromSourceFallback($classReflection, $methodReflection));
             return $meta;
         }
 
         // Group can be defined on class or method (method has priority).
-        $classGroup = $this->extractGroupNameFromAttributes($classReflection->getAttributes());
-        $methodGroup = $this->extractGroupNameFromAttributes($methodReflection->getAttributes());
-        $meta['group'] = $methodGroup ?: $classGroup;
+        $classGroup = $this->extractGroupMetaFromAttributes($classReflection->getAttributes());
+        $methodGroup = $this->extractGroupMetaFromAttributes($methodReflection->getAttributes());
+        $group = $methodGroup['group'] ? $methodGroup : $classGroup;
+        $meta['group'] = $group['group'];
+        $meta['groupDescription'] = $group['groupDescription'];
+        $meta['groupWeight'] = $group['groupWeight'];
         if (! $meta['group']) {
-            $meta['group'] = $this->extractGroupNameFromSourceFallback($classReflection, $methodReflection);
+            $meta = array_merge($meta, $this->extractGroupMetaFromSourceFallback($classReflection, $methodReflection));
         }
 
         foreach ($methodReflection->getAttributes() as $attribute) {
@@ -384,8 +416,10 @@ class OpenApiGenerator
     /**
      * @param  ReflectionAttribute[]  $attributes
      */
-    protected function extractGroupNameFromAttributes(array $attributes)
+    protected function extractGroupMetaFromAttributes(array $attributes)
     {
+        $meta = $this->emptyGroupMeta();
+
         foreach ($attributes as $attribute) {
             if ($attribute->getName() !== 'DcatPlus\\Apidocs\\Attributes\\Group') {
                 continue;
@@ -394,44 +428,53 @@ class OpenApiGenerator
             $args = $attribute->getArguments();
             $name = isset($args['name']) ? $args['name'] : (isset($args[0]) ? $args[0] : null);
             if (is_string($name) && trim($name) !== '') {
-                return trim($name);
+                $description = isset($args['description']) ? $args['description'] : (isset($args[1]) ? $args[1] : null);
+                $weight = isset($args['weight']) ? $args['weight'] : (isset($args[2]) ? $args[2] : null);
+
+                $meta['group'] = trim($name);
+                $meta['groupDescription'] = is_string($description) && trim($description) !== '' ? trim($description) : null;
+                $meta['groupWeight'] = is_numeric($weight) ? (int) $weight : null;
+
+                return $meta;
             }
         }
 
-        return null;
+        return $meta;
     }
 
-    protected function extractGroupNameFromSourceFallback(ReflectionClass $classReflection, ReflectionMethod $methodReflection)
+    protected function extractGroupMetaFromSourceFallback(ReflectionClass $classReflection, ReflectionMethod $methodReflection)
     {
-        $methodGroup = $this->extractGroupNameNearLine(
+        $methodGroup = $this->extractGroupMetaNearLine(
             (string) $methodReflection->getFileName(),
             (int) $methodReflection->getStartLine()
         );
-        if ($methodGroup) {
+        if ($methodGroup['group']) {
             return $methodGroup;
         }
 
-        return $this->extractGroupNameNearLine(
+        return $this->extractGroupMetaNearLine(
             (string) $classReflection->getFileName(),
             (int) $classReflection->getStartLine()
         );
     }
 
-    protected function extractGroupNameNearLine($file, $startLine)
+    protected function extractGroupMetaNearLine($file, $startLine)
     {
+        $meta = $this->emptyGroupMeta();
+
         if (! $file || ! is_file($file) || $startLine <= 1) {
-            return null;
+            return $meta;
         }
 
         $lines = @file($file);
         if (! is_array($lines)) {
-            return null;
+            return $meta;
         }
 
         $from = max(1, $startLine - 8);
         $to = $startLine - 1;
         if ($to < $from) {
-            return null;
+            return $meta;
         }
 
         for ($i = $to; $i >= $from; $i--) {
@@ -440,8 +483,8 @@ class OpenApiGenerator
                 continue;
             }
 
-            if (preg_match('/#\\[\\s*(?:\\\\?DcatPlus\\\\Apidocs\\\\Attributes\\\\)?Group\\s*\\(\\s*([\"\\\'])(.*?)\\1/u', $line, $m)) {
-                return isset($m[2]) ? trim($m[2]) : null;
+            if (preg_match('/#\\[\\s*(?:\\\\?DcatPlus\\\\Apidocs\\\\Attributes\\\\)?Group\\s*\\((.*?)\\)\\s*\\]/u', $line, $m)) {
+                return $this->parseGroupMetaFromSourceArgs(isset($m[1]) ? $m[1] : '');
             }
 
             if (strpos($line, '#[') === false && strpos($line, '//') !== 0 && strpos($line, '/*') !== 0 && strpos($line, '*') !== 0) {
@@ -449,7 +492,39 @@ class OpenApiGenerator
             }
         }
 
-        return null;
+        return $meta;
+    }
+
+    protected function emptyGroupMeta()
+    {
+        return [
+            'group' => null,
+            'groupDescription' => null,
+            'groupWeight' => null,
+        ];
+    }
+
+    protected function parseGroupMetaFromSourceArgs($rawArgs)
+    {
+        $meta = $this->emptyGroupMeta();
+        $args = str_getcsv((string) $rawArgs, ',', "'", '\\');
+        if (count($args) === 1 && strpos((string) $rawArgs, '"') !== false) {
+            $args = str_getcsv((string) $rawArgs, ',', '"', '\\');
+        }
+
+        $name = isset($args[0]) ? trim((string) $args[0], " \t\n\r\0\x0B\"'") : '';
+        if ($name === '') {
+            return $meta;
+        }
+
+        $description = isset($args[1]) ? trim((string) $args[1], " \t\n\r\0\x0B\"'") : '';
+        $weight = isset($args[2]) ? trim((string) $args[2], " \t\n\r\0\x0B\"'") : null;
+
+        $meta['group'] = $name;
+        $meta['groupDescription'] = $description !== '' ? $description : null;
+        $meta['groupWeight'] = is_numeric($weight) ? (int) $weight : null;
+
+        return $meta;
     }
 
     /**
@@ -680,6 +755,8 @@ class OpenApiGenerator
             return [];
         }
 
+        $methodSource = $this->stripNonDocComments($methodSource);
+
         $entries = [];
         $offset = 0;
         while (($validatePos = strpos($methodSource, '->validate(', $offset)) !== false) {
@@ -703,6 +780,36 @@ class OpenApiGenerator
         }
 
         return array_values($entries);
+    }
+
+    protected function stripNonDocComments($source)
+    {
+        if (! is_string($source) || $source === '') {
+            return '';
+        }
+
+        $tokens = token_get_all("<?php\n".$source);
+        $cleaned = '';
+
+        foreach ($tokens as $token) {
+            if (is_array($token)) {
+                if ($token[0] === T_OPEN_TAG) {
+                    continue;
+                }
+
+                if ($token[0] === T_COMMENT) {
+                    $cleaned .= str_repeat("\n", substr_count($token[1], "\n"));
+                    continue;
+                }
+
+                $cleaned .= $token[1];
+                continue;
+            }
+
+            $cleaned .= $token;
+        }
+
+        return $cleaned;
     }
 
     protected function extractBracketBlock($source, $startPos, $open, $close)
@@ -993,6 +1100,137 @@ class OpenApiGenerator
                 'description' => 'Default Server',
             ],
         ];
+    }
+
+    protected function makeTags(array $paths, array $config)
+    {
+        $seen = [];
+        foreach ($paths as $pathItem) {
+            foreach ($pathItem as $operation) {
+                if (! is_array($operation) || empty($operation['tags']) || ! is_array($operation['tags'])) {
+                    continue;
+                }
+
+                foreach ($operation['tags'] as $tag) {
+                    $tag = trim((string) $tag);
+                    if ($tag !== '') {
+                        if (! isset($seen[$tag])) {
+                            $seen[$tag] = [
+                                'name' => $tag,
+                                'description' => null,
+                                'weight' => null,
+                            ];
+                        }
+
+                        $groupMeta = isset($operation['x-apidocs-group']) && is_array($operation['x-apidocs-group'])
+                            ? $operation['x-apidocs-group']
+                            : [];
+
+                        if (isset($groupMeta['description']) && ! $seen[$tag]['description']) {
+                            $seen[$tag]['description'] = (string) $groupMeta['description'];
+                        }
+
+                        if (isset($groupMeta['weight']) && is_numeric($groupMeta['weight'])) {
+                            $weight = (int) $groupMeta['weight'];
+                            if (is_null($seen[$tag]['weight']) || $weight < $seen[$tag]['weight']) {
+                                $seen[$tag]['weight'] = $weight;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        $tags = array_values($seen);
+        usort($tags, function ($left, $right) {
+            return $this->compareGroupMeta($left, $right);
+        });
+
+        return array_values(array_map(function ($item) {
+            $tag = ['name' => $item['name']];
+            if ($item['description']) {
+                $tag['description'] = $item['description'];
+            }
+
+            return $tag;
+        }, $tags));
+    }
+
+    protected function sortPathsByTags(array $paths, array $config)
+    {
+        uksort($paths, function ($leftPath, $rightPath) use ($paths) {
+            $leftGroup = $this->firstPathGroupMeta($paths[$leftPath]);
+            $rightGroup = $this->firstPathGroupMeta($paths[$rightPath]);
+            $tagCompare = $this->compareGroupMeta($leftGroup, $rightGroup);
+
+            if ($tagCompare !== 0) {
+                return $tagCompare;
+            }
+
+            return strcmp((string) $leftPath, (string) $rightPath);
+        });
+
+        foreach ($paths as $path => $pathItem) {
+            uksort($pathItem, function ($leftMethod, $rightMethod) {
+                $order = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'trace'];
+                $leftIndex = array_search($leftMethod, $order, true);
+                $rightIndex = array_search($rightMethod, $order, true);
+
+                $leftIndex = $leftIndex === false ? 999 : $leftIndex;
+                $rightIndex = $rightIndex === false ? 999 : $rightIndex;
+
+                if ($leftIndex === $rightIndex) {
+                    return strcmp((string) $leftMethod, (string) $rightMethod);
+                }
+
+                return $leftIndex < $rightIndex ? -1 : 1;
+            });
+            $paths[$path] = $pathItem;
+        }
+
+        return $paths;
+    }
+
+    protected function firstPathGroupMeta(array $pathItem)
+    {
+        foreach ($pathItem as $operation) {
+            if (is_array($operation) && ! empty($operation['tags']) && is_array($operation['tags'])) {
+                $meta = [
+                    'name' => (string) reset($operation['tags']),
+                    'description' => null,
+                    'weight' => null,
+                ];
+
+                if (isset($operation['x-apidocs-group']) && is_array($operation['x-apidocs-group'])) {
+                    if (isset($operation['x-apidocs-group']['description'])) {
+                        $meta['description'] = (string) $operation['x-apidocs-group']['description'];
+                    }
+                    if (isset($operation['x-apidocs-group']['weight']) && is_numeric($operation['x-apidocs-group']['weight'])) {
+                        $meta['weight'] = (int) $operation['x-apidocs-group']['weight'];
+                    }
+                }
+
+                return $meta;
+            }
+        }
+
+        return [
+            'name' => 'Default',
+            'description' => null,
+            'weight' => null,
+        ];
+    }
+
+    protected function compareGroupMeta(array $left, array $right)
+    {
+        $leftWeight = isset($left['weight']) && is_numeric($left['weight']) ? (int) $left['weight'] : PHP_INT_MAX;
+        $rightWeight = isset($right['weight']) && is_numeric($right['weight']) ? (int) $right['weight'] : PHP_INT_MAX;
+
+        if ($leftWeight !== $rightWeight) {
+            return $leftWeight < $rightWeight ? -1 : 1;
+        }
+
+        return strcmp((string) $left['name'], (string) $right['name']);
     }
 
     protected function makeAbsoluteUrl($path, $domain = null)

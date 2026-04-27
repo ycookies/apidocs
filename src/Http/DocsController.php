@@ -23,6 +23,7 @@ class DocsController
         return view('apidocs::index', [
             'spec' => $spec,
             'config' => $config,
+            'jsonUrl' => url(ltrim(config('apidocs.json_path', config('apidocs.route.json', 'docs/apidocs.json')), '/')),
         ]);
     }
 }

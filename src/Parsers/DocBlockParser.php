@@ -19,6 +19,9 @@ class DocBlockParser
             'responses' => [],
             'authenticated' => null,
             'deprecated' => false,
+            'internal' => false,
+            'groupDescription' => null,
+            'groupWeight' => null,
         ];
 
         if (! $doc || ! is_string($doc)) {
@@ -41,11 +44,6 @@ class DocBlockParser
         $descLines = [];
 
         foreach ($cleanLines as $line) {
-            if (Str::startsWith($line, '@group ')) {
-                $parsed['group'] = trim(substr($line, 7));
-                continue;
-            }
-
             if (Str::startsWith($line, '@queryParam ')) {
                 $parsed['queryParams'][] = $this->parseParamLine(substr($line, 12), 'query');
                 continue;
@@ -83,6 +81,11 @@ class DocBlockParser
 
             if (Str::startsWith($line, '@deprecated')) {
                 $parsed['deprecated'] = true;
+                continue;
+            }
+
+            if (Str::startsWith($line, '@internal')) {
+                $parsed['internal'] = true;
                 continue;
             }
 

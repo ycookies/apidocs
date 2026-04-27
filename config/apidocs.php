@@ -29,6 +29,9 @@ return [
         'logo' => '',
         'try_it_credentials_policy' => 'include',
         'layout' => 'responsive',
+        'search' => true,
+        'export_json' => true,
+        'server_switcher' => true,
     ],
 
     /*
@@ -74,5 +77,7 @@ return [
     'scan' => [
         'prefixes' => ['api', 'openapi'],
         'domains' => [],
+        // Internal endpoints marked with @internal are hidden by default.
+        'include_internal' => false,
     ],
 ];
