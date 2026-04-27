@@ -4,10 +4,36 @@ namespace DcatPlus\Apidocs\Http;
 
 use DcatPlus\Apidocs\Generators\OpenApiGenerator;
 use DcatPlus\Apidocs\Support\Utf8Sanitizer;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 
 class DocsController
 {
+    public function passwordForm()
+    {
+        return view('apidocs::password', [
+            'uiUrl' => url(ltrim(config('apidocs.ui_path', config('apidocs.route.docs', 'docs/apidocs')), '/')),
+            'error' => session('apidocs_password_error'),
+        ]);
+    }
+
+    public function unlock(Request $request): RedirectResponse
+    {
+        $inputPassword = (string) $request->input('password', '');
+        $viewPassword = (string) config('apidocs.view_password', '');
+
+        if ($viewPassword !== '' && hash_equals($viewPassword, $inputPassword)) {
+            $request->session()->put('apidocs.unlocked', true);
+
+            return redirect()->to(url(ltrim(config('apidocs.ui_path', config('apidocs.route.docs', 'docs/apidocs')), '/')));
+        }
+
+        return redirect()
+            ->route('apidocs.password.form')
+            ->with('apidocs_password_error', '密码不正确');
+    }
+
     public function json(OpenApiGenerator $generator)
     {
         $spec = Utf8Sanitizer::clean($generator->generate(config('apidocs', [])));

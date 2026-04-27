@@ -45,6 +45,12 @@ return [
      */
     'middleware' => ['web', RestrictedDocsAccess::class],
 
+    /*
+     * Optional plain text password for docs viewing.
+     * When set, users must enter this password before accessing docs UI/JSON.
+     */
+    'view_password' => env('APIDOCS_VIEW_PASSWORD'),
+
     'auth' => [
         // When true, endpoints are treated as authenticated by default.
         // Use @unauthenticated on specific actions to opt out.
